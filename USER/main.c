@@ -9,12 +9,10 @@
 #define TOKEN        "version=2018-10-31&res=products%2F7RHxUfMWFA%2Fdevices%2Fbusstop001&et=2112765194&method=sha1&sign=Pw%2F2MJEfJ%2FwiFdP%2BXCByZwUmBC0%3D"
 #define PUB_TOPIC    "$sys/" PRODUCT_ID "/" DEVICE_NAME "/thing/property/post"
 
-/* ============ 暂未接入的传感器：先用标称值占位 ============ */
-/* 温度/湿度：预留 DHT11 单总线接口  粉尘：预留 GP2Y1010(A4/PA5) */
-/* 这里用字符串下发，避免 MicroLIB 的 printf/sprintf 不支持 %f 的问题 */
-#define TEMP_STR   "25.0"     /* ℃   */
-#define HUMI_STR   "60.0"     /* %RH  */
-#define DUST_STR   "35.0"     /* μg/m3 */
+/* ============ 尚未接入的传感器：先用标称值占位 ============ */
+/* 温湿度：DHT11（PA6 单总线）  粉尘：预留 GP2Y1010(A4/PA5) */
+/* 字符串下发，避免 MicroLIB 的 printf/sprintf 不支持 %f 的问题 */
+#define DUST_STR   "35.0"     /* μg/m3 粉尘占位（GP2Y1010 未接） */
 
 /* ================= USART3: debug printf (CH340, 115200) ================= */
 static void USART3_Init(void)
@@ -173,23 +171,124 @@ static uint16_t ADC_Read(uint8_t channel)
     return ADC_GetConversionValue(ADC1);
 }
 
+/* ================= DHT11: PA6 单总线 ================= */
+#define DHT11_PORT   GPIOA
+#define DHT11_PIN    GPIO_Pin_6
+
+/* 用 DWT 周期计数器做微秒延时（72MHz -> 1us = 72 个周期） */
+static void DHT11_DelayUs(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = us * (SystemCoreClock / 1000000);
+    while ((DWT->CYCCNT - start) < ticks) { }
+}
+
+static void DHT11_SetMode(GPIOMode_TypeDef mode)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    GPIO_InitStructure.GPIO_Pin   = DHT11_PIN;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_InitStructure.GPIO_Mode  = mode;
+    GPIO_Init(DHT11_PORT, &GPIO_InitStructure);
+}
+
+static void DHT11_Init(void)
+{
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    DHT11_SetMode(GPIO_Mode_Out_PP);
+    GPIO_SetBits(DHT11_PORT, DHT11_PIN);       /* 空闲总线为高 */
+}
+
+/* 等引脚变成 level：超时(us)返回 0 */
+static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = timeout_us * (SystemCoreClock / 1000000);
+    while (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) != level)
+    {
+        if ((DWT->CYCCNT - start) > ticks) return 0;
+    }
+    return 1;
+}
+
+/* 测一个高电平持续的微秒数，超时返回 0xFFFF */
+static uint16_t DHT11_HighWidth(void)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t us_per_tick = SystemCoreClock / 1000000;
+    while (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) != 0)
+    {
+        if ((DWT->CYCCNT - start) > 300 * us_per_tick) return 0xFFFF;
+    }
+    return (uint16_t)((DWT->CYCCNT - start) / us_per_tick);
+}
+
+/* 读一次温湿度，成功返回 1；humi/temp 均为 整数.小数 */
+static uint8_t DHT11_Read(uint8_t *humi_i, uint8_t *humi_d,
+                          uint8_t *temp_i, uint8_t *temp_d)
+{
+    uint8_t  buf[5], i, j, byte = 0;
+    uint16_t w;
+
+    /* 起始信号：拉低 20ms，再拉高 30us 后释放总线 */
+    DHT11_SetMode(GPIO_Mode_Out_PP);
+    GPIO_ResetBits(DHT11_PORT, DHT11_PIN);
+    Delay(20);
+    GPIO_SetBits(DHT11_PORT, DHT11_PIN);
+    DHT11_DelayUs(30);
+
+    DHT11_SetMode(GPIO_Mode_IPU);              /* 切回输入，等 DHT11 应答 */
+
+    if (!DHT11_WaitLevel(0, 200)) return 0;    /* 80us 低电平应答 */
+    if (!DHT11_WaitLevel(1, 200)) return 0;    /* 80us 低结束 */
+    if (!DHT11_WaitLevel(0, 200)) return 0;    /* 80us 高结束，开始数据位 */
+
+    for (i = 0; i < 5; i++)
+    {
+        byte = 0;
+        for (j = 0; j < 8; j++)
+        {
+            if (!DHT11_WaitLevel(1, 200)) return 0;   /* 50us 低电平结束 */
+            w = DHT11_HighWidth();
+            byte <<= 1;
+            if (w > 45) byte |= 1;         /* 高 26~28us=0，70us=1 */
+        }
+        buf[i] = byte;
+    }
+
+    if ((uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]) != buf[4]) return 0; /* 校验 */
+
+    *humi_i = buf[0];
+    *humi_d = buf[1];
+    *temp_i = buf[2];
+    *temp_d = buf[3];
+    return 1;
+}
+
 /* ================= main ================= */
 int main(void)
 {
     uint16_t light_adc, s, smin, smax;
     int32_t  lux, noise_db, pp, people, congestion;
     char     json[320];
+    char     temp_str[10], humi_str[10];
     uint16_t len;
     uint8_t  ok;
+    uint8_t  dht_ok, t_int = 25, t_dec = 0, h_int = 60, h_dec = 0;
     int      i;
 
     Delay_Init();
     USART3_Init();
     ADC1_Init();
     USART2_Init();
+    DHT11_Init();
 
     printf("\r\n====================================\r\n");
-    printf("BusStopMonitor step6: upload 7 properties\r\n");
+    printf("BusStopMonitor step7: DHT11 + 7 properties upload\r\n");
     printf("====================================\r\n");
 
     printf("wait BC260Y boot 4s ...\r\n");
@@ -267,20 +366,32 @@ int main(void)
             congestion = 2;      /* 2 = 拥挤 */
         }
 
-        printf("light_adc=%u lux=%ld | pp=%ld noise=%ld dB | people=%ld cong=%ld\r\n",
+        /* ---------- 温湿度：DHT11 (PA6) ---------- */
+        dht_ok = DHT11_Read(&h_int, &h_dec, &t_int, &t_dec);
+        if (!dht_ok)
+        {
+            /* 读失败保留上一次的值（上电初值为 25.0 / 60.0） */
+        }
+        sprintf(temp_str, "%u.%u", (unsigned)t_int, (unsigned)t_dec);
+        sprintf(humi_str, "%u.%u", (unsigned)h_int, (unsigned)h_dec);
+
+        printf("light_adc=%u lux=%ld | pp=%ld noise=%ld dB | people=%ld cong=%ld | dht=%u.%uC %u.%u%% %s\r\n",
                (unsigned)light_adc, (long)lux, (long)pp, (long)noise_db,
-               (long)people, (long)congestion);
+               (long)people, (long)congestion,
+               (unsigned)t_int, (unsigned)t_dec, (unsigned)h_int, (unsigned)h_dec,
+               dht_ok ? "OK" : "FAIL");
 
         /* ---------- 拼 JSON：7 个属性一次上报 ---------- */
         sprintf(json,
                 "{\"id\":\"1\",\"version\":\"1.0\",\"params\":{"
-                "\"temperature\":{\"value\":" TEMP_STR "},"
-                "\"humidity\":{\"value\":" HUMI_STR "},"
+                "\"temperature\":{\"value\":%s},"
+                "\"humidity\":{\"value\":%s},"
                 "\"dust\":{\"value\":" DUST_STR "},"
                 "\"noise\":{\"value\":%ld},"
                 "\"light\":{\"value\":%ld},"
                 "\"people\":{\"value\":%ld},"
                 "\"congestion\":{\"value\":%ld}}}",
+                temp_str, humi_str,
                 (long)noise_db, (long)lux,
                 (long)people, (long)congestion);
         len = (uint16_t)strlen(json);
