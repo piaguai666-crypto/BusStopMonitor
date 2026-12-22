@@ -1,0 +1,8 @@
+# Keil MDK build outputs
+OBJ/
+USER/DebugConfig/
+USER/Listings/
+*.uvguix.*
+
+# Local backups
+*.bak
